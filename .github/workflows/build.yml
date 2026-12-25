@@ -10,6 +10,10 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
+      - uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: kar-imza
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
@@ -31,8 +35,8 @@ jobs:
                   applicationId 'com.kar.yagisi'
                   minSdk 28
                   targetSdk 34
-                  versionCode 2
-                  versionName '2.0'
+                  versionCode 3
+                  versionName '3.0'
               }
           }
           EOF
@@ -110,6 +114,8 @@ jobs:
           import java.util.*;
 
           public class SnowService extends AccessibilityService {
+              // Honor X8b ana ekran satirlari (1080 piksel genislige gore)
+              private static final int[] ROWS = {217, 517, 815, 1114, 1413, 1712, 2160};
               private SnowView snow;
               private String home = "";
               private final Handler handler = new Handler(Looper.getMainLooper());
@@ -151,28 +157,82 @@ jobs:
                   }
                   AccessibilityNodeInfo root = getRootInActiveWindow();
                   if (root == null || root.getPackageName() == null) return;
-                  if (home.contentEquals(root.getPackageName())) {
-                      snow.setMode(1);
-                      List<Rect> icons = new ArrayList<>();
-                      scan(root, icons);
-                      snow.setIcons(icons);
-                  } else {
+                  if (!home.contentEquals(root.getPackageName())) {
                       snow.setMode(0);
+                      return;
                   }
+                  snow.setMode(1);
+                  List<Rect> cells = new ArrayList<>(), boxes = new ArrayList<>(), small = new ArrayList<>();
+                  scan(root, cells, boxes, small);
+                  snow.setLedges(shapes(cells, boxes, small));
               }
 
-              private void scan(AccessibilityNodeInfo n, List<Rect> out) {
+              private void scan(AccessibilityNodeInfo n, List<Rect> cells, List<Rect> boxes, List<Rect> small) {
                   if (n == null || !n.isVisibleToUser()) return;
                   Rect b = new Rect();
                   n.getBoundsInScreen(b);
-                  boolean named = n.getText() != null || n.getContentDescription() != null;
-                  if (named && (n.isClickable() || n.isLongClickable())
-                          && b.width() > 0 && b.width() < snow.getWidth() / 3
-                          && b.height() > 0 && b.height() < snow.getHeight() / 5) {
-                      out.add(b);
-                      return;
+                  float w = b.width() / (float) snow.getWidth();
+                  float h = b.height() / (float) snow.getHeight();
+                  if (n.isClickable() || n.isLongClickable()) {
+                      if (w > 0.34f && w < 0.5f && h > 0.13f && h < 0.25f) { boxes.add(b); return; }
+                      if (w > 0.19f && w < 0.27f && h > 0.06f && h < 0.15f) { cells.add(b); return; }
+                      if (w > 0.08f && w < 0.18f && h > 0.035f && h < 0.1f) { small.add(b); return; }
                   }
-                  for (int i = 0; i < n.getChildCount(); i++) scan(n.getChild(i), out);
+                  for (int i = 0; i < n.getChildCount(); i++) scan(n.getChild(i), cells, boxes, small);
+              }
+
+              private float row(float y) {
+                  float u = snow.getWidth() / 1080f;
+                  for (int r : ROWS) if (Math.abs(r * u - y) < 85 * u) return r * u;
+                  return -1;
+              }
+
+              private void add(List<Ledge> out, float left, float top, float width, float radius, float max) {
+                  float u = snow.getWidth() / 1080f;
+                  if (top < 0) return;
+                  for (Ledge l : out)
+                      if (Math.abs(l.left - left * u) < 60 * u && Math.abs(l.top - top) < 60 * u) return;
+                  out.add(new Ledge(left * u, top, width * u, radius * u, max * u));
+              }
+
+              private void addBox(List<Ledge> out, Rect r, int nodeHeight) {
+                  boolean leftSide = r.centerX() < snow.getWidth() / 2;
+                  add(out, leftSide ? 74 : 576, row(r.top + nodeHeight * 0.08f), 430, 65, 24);
+              }
+
+              private List<Ledge> shapes(List<Rect> cells, List<Rect> boxes, List<Rect> small) {
+                  float u = snow.getWidth() / 1080f;
+                  List<Ledge> out = new ArrayList<>();
+                  for (Rect b : boxes) addBox(out, b, b.height() / 3);
+                  small.sort(Comparator.comparingInt(Rect::centerY));
+                  int start = 0;
+                  for (int i = 1; i <= small.size(); i++) {
+                      if (i < small.size()
+                              && small.get(i).centerY() - small.get(i - 1).centerY() < snow.getHeight() * 0.09f) continue;
+                      List<Rect> group = small.subList(start, i);
+                      start = i;
+                      Rect all = new Rect(group.get(0));
+                      for (Rect r : group) all.union(r);
+                      boolean oneRow = group.get(group.size() - 1).centerY() - group.get(0).centerY()
+                              < snow.getHeight() * 0.03f;
+                      if (oneRow) {
+                          if (all.width() > snow.getWidth() * 0.6f)
+                              add(out, 62, group.get(0).centerY() - 72 * u, 956, 72, 18);
+                          continue;
+                      }
+                      for (int side = 0; side < 2; side++) {
+                          Rect box = null;
+                          for (Rect r : group) {
+                              if ((r.centerX() < snow.getWidth() / 2) != (side == 0)) continue;
+                              if (box == null) box = new Rect(r);
+                              else box.union(r);
+                          }
+                          if (box != null) addBox(out, box, group.get(0).height());
+                      }
+                  }
+                  for (Rect b : cells)
+                      add(out, b.centerX() / u - 74, row(b.top + b.height() * 0.08f), 149, 36, 17);
+                  return out;
               }
 
               @Override
@@ -190,8 +250,35 @@ jobs:
               }
 
               static class Ledge {
-                  Rect box;
-                  float amount;
+                  static final int M = 28;
+                  float left, top;
+                  final float width, rad, max;
+                  final float[] s = new float[M];
+
+                  Ledge(float left, float top, float width, float rad, float max) {
+                      this.left = left;
+                      this.top = top;
+                      this.width = width;
+                      this.rad = rad;
+                      this.max = max;
+                  }
+
+                  float x(int i) {
+                      float in = rad * 0.2f;
+                      return left + in + i * (width - 2 * in) / (M - 1);
+                  }
+
+                  float surface(float x) {
+                      float d = Math.max(0, Math.min(x - left, left + width - x));
+                      if (d >= rad) return top;
+                      return top + rad - (float) Math.sqrt(rad * rad - (rad - d) * (rad - d));
+                  }
+
+                  float cap(int i) {
+                      double end = Math.min(1, Math.min(i, M - 1 - i) / 5.0);
+                      double bump = 0.8 + 0.2 * Math.sin(i * 0.8 + left * 0.05 + top * 0.03);
+                      return (float) (max * Math.sqrt(end) * bump);
+                  }
               }
 
               static class SnowView extends View {
@@ -212,7 +299,6 @@ jobs:
                   SnowView(Context c) {
                       super(c);
                       dp = c.getResources().getDisplayMetrics().density;
-                      paint.setColor(0xEEFFFFFF);
                   }
 
                   void setMode(int m) {
@@ -236,19 +322,16 @@ jobs:
                       invalidate();
                   }
 
-                  void setIcons(List<Rect> icons) {
+                  void setLedges(List<Ledge> found) {
                       int[] at = new int[2];
                       getLocationOnScreen(at);
                       Map<String, Ledge> next = new HashMap<>();
-                      for (Rect box : icons) {
-                          box.offset(-at[0], -at[1]);
-                          String key = box.toShortString();
-                          Ledge l = ledges.remove(key);
-                          if (l == null) {
-                              l = new Ledge();
-                              l.box = box;
-                          }
-                          next.put(key, l);
+                      for (Ledge f : found) {
+                          f.left -= at[0];
+                          f.top -= at[1];
+                          String key = Math.round(f.left) + "," + Math.round(f.top) + "," + Math.round(f.width);
+                          Ledge old = ledges.remove(key);
+                          next.put(key, old != null ? old : f);
                       }
                       for (Ledge gone : ledges.values()) shed(gone);
                       ledges.clear();
@@ -256,18 +339,42 @@ jobs:
                   }
 
                   private void shed(Ledge l) {
-                      if (l.amount < dp) return;
-                      for (int k = 0; k < 8; k++) {
-                          debris.add(new float[]{
-                                  l.box.left + rnd.nextFloat() * l.box.width(),
-                                  top(l) - rnd.nextFloat() * l.amount,
-                                  rnd.nextFloat() * 60 * dp,
-                                  (0.8f + rnd.nextFloat()) * dp});
+                      for (int i = 0; i < Ledge.M; i += 3) {
+                          if (l.s[i] < dp) continue;
+                          debris.add(new float[]{l.x(i), l.surface(l.x(i)) - l.s[i] / 2,
+                                  rnd.nextFloat() * 60 * dp, (0.8f + rnd.nextFloat()) * dp});
                       }
                   }
 
-                  private float top(Ledge l) {
-                      return l.box.top + l.box.height() * 0.08f;
+                  private boolean land(Ledge l, int i, float before) {
+                      if (x[i] < l.x(0) || x[i] > l.x(Ledge.M - 1)) return false;
+                      int c = Math.round((x[i] - l.x(0)) / (l.x(1) - l.x(0)));
+                      c = Math.max(0, Math.min(Ledge.M - 1, c));
+                      float t = l.surface(x[i]) - l.s[c];
+                      if (before >= t || y[i] < t) return false;
+                      for (int k = -2; k <= 2; k++) {
+                          int j = c + k;
+                          if (j >= 0 && j < Ledge.M)
+                              l.s[j] = Math.min(l.cap(j), l.s[j] + r[i] * 0.4f * (3 - Math.abs(k)) / 3);
+                      }
+                      return true;
+                  }
+
+                  private void drawLedge(Canvas canvas, Ledge l, float shift, int color) {
+                      path.reset();
+                      path.moveTo(l.x(0), l.surface(l.x(0)) + shift);
+                      for (int i = 1; i < Ledge.M - 1; i++) {
+                          float x1 = l.x(i), y1 = l.surface(x1) - l.s[i];
+                          float x2 = l.x(i + 1), y2 = l.surface(x2) - l.s[i + 1];
+                          path.quadTo(x1, y1 + shift, (x1 + x2) / 2, (y1 + y2) / 2 + shift);
+                      }
+                      float end = l.x(Ledge.M - 1);
+                      path.lineTo(end, l.surface(end) + shift);
+                      for (int i = Ledge.M - 2; i >= 0; i--)
+                          path.lineTo(l.x(i), l.surface(l.x(i)) + Math.min(l.s[i] * 0.3f, 2 * dp) + shift);
+                      path.close();
+                      paint.setColor(color);
+                      canvas.drawPath(path, paint);
                   }
 
                   @Override
@@ -279,6 +386,7 @@ jobs:
                       boolean falling = mode == 0;
                       float col = w / (float) (COLS - 1);
                       boolean busy = !falling;
+                      paint.setColor(0xEEFFFFFF);
 
                       for (int i = 0; i < N; i++) {
                           if (!alive[i]) continue;
@@ -290,13 +398,7 @@ jobs:
                           boolean landed = false;
                           if (mode == 1) {
                               for (Ledge l : ledges.values()) {
-                                  float t = top(l) - l.amount * 0.5f;
-                                  float side = l.box.width() * 0.15f;
-                                  if (before < t && y[i] >= t && x[i] > l.box.left + side && x[i] < l.box.right - side) {
-                                      l.amount = Math.min(9 * dp, l.amount + r[i] * 0.45f);
-                                      landed = true;
-                                      break;
-                                  }
+                                  if (land(l, i, before)) { landed = true; break; }
                               }
                           }
                           int c = Math.max(0, Math.min(COLS - 1, Math.round(x[i] / col)));
@@ -304,7 +406,7 @@ jobs:
                               for (int k = -3; k <= 3; k++) {
                                   int j = c + k;
                                   if (j >= 0 && j < COLS)
-                                      pile[j] = Math.min(h * 0.05f, pile[j] + r[i] * 0.15f * (4 - Math.abs(k)) / 4);
+                                      pile[j] = Math.min(h * 0.03f, pile[j] + r[i] * 0.15f * (4 - Math.abs(k)) / 4);
                               }
                               landed = true;
                           }
@@ -326,15 +428,10 @@ jobs:
                       }
 
                       for (Ledge l : ledges.values()) {
-                          if (l.amount <= 0) continue;
-                          float left = l.box.left + l.box.width() * 0.15f;
-                          float right = l.box.right - l.box.width() * 0.15f;
-                          float t = top(l);
-                          path.reset();
-                          path.moveTo(left, t);
-                          path.quadTo((left + right) / 2, t - l.amount * 2, right, t);
-                          path.quadTo((left + right) / 2, t + 2 * dp, left, t);
-                          canvas.drawPath(path, paint);
+                          for (int i = 0; i < Ledge.M; i++)
+                              l.s[i] = Math.min(l.cap(i), l.s[i] + l.cap(i) * dt / 40);
+                          drawLedge(canvas, l, 1.2f * dp, 0xCCB8CDE0);
+                          drawLedge(canvas, l, 0, 0xFAFFFFFF);
                       }
 
                       path.reset();
@@ -346,6 +443,7 @@ jobs:
                       }
                       path.lineTo(w, h);
                       path.close();
+                      paint.setColor(0xEEFFFFFF);
                       canvas.drawPath(path, paint);
 
                       if (busy) postInvalidateDelayed(16);
@@ -358,4 +456,4 @@ jobs:
       - run: gh release create "v${{ github.run_number }}" Kar.apk --title Kar --notes Kar
         env:
           GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }} 
+          GH_REPO: ${{ github.repository }}
