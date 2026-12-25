@@ -15,7 +15,7 @@ jobs:
           gradle-version: '8.7'
       - name: Dosyalar
         run: |
-          mkdir -p app/src/main/java/com/kar/yagisi
+          mkdir -p app/src/main/java/com/kar/yagisi app/src/main/res/xml app/src/main/res/values
           cat > settings.gradle <<'EOF'
           pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
           dependencyResolutionManagement { repositories { google(); mavenCentral() } }
@@ -29,19 +29,33 @@ jobs:
               compileSdk 34
               defaultConfig {
                   applicationId 'com.kar.yagisi'
-                  minSdk 26
+                  minSdk 28
                   targetSdk 34
-                  versionCode 1
-                  versionName '1.0'
+                  versionCode 2
+                  versionName '2.0'
               }
           }
           EOF
+          cat > app/src/main/res/values/s.xml <<'EOF'
+          <resources>
+            <string name="d">Kar efekti. Ana ekrandaki simgelerin yerini okur. Internet izni yoktur.</string>
+          </resources>
+          EOF
+          cat > app/src/main/res/xml/acc.xml <<'EOF'
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:canRetrieveWindowContent="true"
+              android:description="@string/d"/>
+          EOF
           cat > app/src/main/AndroidManifest.xml <<'EOF'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-            <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
-            <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
-            <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
-            <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+            <queries>
+              <intent>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.HOME"/>
+              </intent>
+            </queries>
             <application android:label="Kar" android:icon="@android:drawable/star_on">
               <activity android:name=".MainActivity" android:exported="true">
                 <intent-filter>
@@ -49,8 +63,12 @@ jobs:
                   <category android:name="android.intent.category.LAUNCHER"/>
                 </intent-filter>
               </activity>
-              <service android:name=".SnowService" android:exported="false" android:foregroundServiceType="specialUse">
-                <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="Snow overlay"/>
+              <service android:name=".SnowService" android:exported="true"
+                  android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                <intent-filter>
+                  <action android:name="android.accessibilityservice.AccessibilityService"/>
+                </intent-filter>
+                <meta-data android:name="android.accessibilityservice" android:resource="@xml/acc"/>
               </service>
             </application>
           </manifest>
@@ -59,151 +77,278 @@ jobs:
           package com.kar.yagisi;
           import android.app.Activity;
           import android.content.Intent;
-          import android.net.Uri;
-          import android.os.Build;
           import android.os.Bundle;
           import android.provider.Settings;
-          import android.view.Gravity;
           import android.widget.Button;
-          import android.widget.LinearLayout;
 
           public class MainActivity extends Activity {
               @Override
               protected void onCreate(Bundle state) {
                   super.onCreate(state);
-                  LinearLayout box = new LinearLayout(this);
-                  box.setOrientation(LinearLayout.VERTICAL);
-                  box.setGravity(Gravity.CENTER);
-                  Button start = new Button(this);
-                  start.setText("Karı başlat");
-                  start.setOnClickListener(v -> {
-                      if (!Settings.canDrawOverlays(this)) {
-                          startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                                  Uri.parse("package:" + getPackageName())));
-                          return;
-                      }
-                      startForegroundService(new Intent(this, SnowService.class));
-                  });
-                  Button stop = new Button(this);
-                  stop.setText("Karı durdur");
-                  stop.setOnClickListener(v -> stopService(new Intent(this, SnowService.class)));
-                  box.addView(start);
-                  box.addView(stop);
-                  setContentView(box);
-                  if (Build.VERSION.SDK_INT >= 33)
-                      requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 1);
+                  Button b = new Button(this);
+                  b.setText("Karı aç / kapat (Erişilebilirlik)");
+                  b.setOnClickListener(v -> startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
+                  setContentView(b);
               }
           }
           EOF
           cat > app/src/main/java/com/kar/yagisi/SnowService.java <<'EOF'
           package com.kar.yagisi;
-          import android.app.*;
+          import android.accessibilityservice.AccessibilityService;
+          import android.app.KeyguardManager;
           import android.content.Context;
           import android.content.Intent;
+          import android.content.pm.ResolveInfo;
           import android.graphics.*;
-          import android.os.IBinder;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.os.PowerManager;
           import android.view.View;
           import android.view.WindowManager;
-          import java.util.Random;
+          import android.view.accessibility.AccessibilityEvent;
+          import android.view.accessibility.AccessibilityNodeInfo;
+          import java.util.*;
 
-          public class SnowService extends Service {
-              private View snow;
+          public class SnowService extends AccessibilityService {
+              private SnowView snow;
+              private String home = "";
+              private final Handler handler = new Handler(Looper.getMainLooper());
+              private final Runnable tick = new Runnable() {
+                  @Override
+                  public void run() {
+                      check();
+                      handler.postDelayed(this, 400);
+                  }
+              };
 
               @Override
-              public IBinder onBind(Intent intent) { return null; }
+              protected void onServiceConnected() {
+                  ResolveInfo info = getPackageManager().resolveActivity(
+                          new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME), 65536);
+                  if (info != null) home = info.activityInfo.packageName;
+                  snow = new SnowView(this);
+                  WindowManager.LayoutParams p = new WindowManager.LayoutParams(-1, -1,
+                          WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                          WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                                  | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                                  | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                                  | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                          PixelFormat.TRANSLUCENT);
+                  p.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+                  getSystemService(WindowManager.class).addView(snow, p);
+                  handler.post(tick);
+              }
 
-              @Override
-              public int onStartCommand(Intent intent, int flags, int startId) {
-                  if (intent != null && "STOP".equals(intent.getAction())) {
-                      stopSelf();
-                      return START_NOT_STICKY;
+              private void check() {
+                  if (snow == null || snow.getWidth() == 0) return;
+                  if (!getSystemService(PowerManager.class).isInteractive()) {
+                      snow.setMode(0);
+                      return;
                   }
-                  getSystemService(NotificationManager.class).createNotificationChannel(
-                          new NotificationChannel("kar", "Kar", NotificationManager.IMPORTANCE_LOW));
-                  PendingIntent stop = PendingIntent.getService(this, 0,
-                          new Intent(this, SnowService.class).setAction("STOP"), PendingIntent.FLAG_IMMUTABLE);
-                  startForeground(1, new Notification.Builder(this, "kar")
-                          .setSmallIcon(android.R.drawable.star_on)
-                          .setContentTitle("Kar yağıyor")
-                          .setContentText("Durdurmak için dokun")
-                          .setContentIntent(stop)
-                          .build());
-                  if (snow == null) {
-                      snow = new SnowView(this);
-                      WindowManager.LayoutParams p = new WindowManager.LayoutParams(-1, -1,
-                              WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                              WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
-                                      | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
-                                      | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-                              PixelFormat.TRANSLUCENT);
-                      p.alpha = 0.8f;
-                      getSystemService(WindowManager.class).addView(snow, p);
+                  if (getSystemService(KeyguardManager.class).isKeyguardLocked()) {
+                      snow.setMode(2);
+                      return;
                   }
-                  return START_NOT_STICKY;
+                  AccessibilityNodeInfo root = getRootInActiveWindow();
+                  if (root == null || root.getPackageName() == null) return;
+                  if (home.contentEquals(root.getPackageName())) {
+                      snow.setMode(1);
+                      List<Rect> icons = new ArrayList<>();
+                      scan(root, icons);
+                      snow.setIcons(icons);
+                  } else {
+                      snow.setMode(0);
+                  }
+              }
+
+              private void scan(AccessibilityNodeInfo n, List<Rect> out) {
+                  if (n == null || !n.isVisibleToUser()) return;
+                  Rect b = new Rect();
+                  n.getBoundsInScreen(b);
+                  boolean named = n.getText() != null || n.getContentDescription() != null;
+                  if (named && (n.isClickable() || n.isLongClickable())
+                          && b.width() > 0 && b.width() < snow.getWidth() / 3
+                          && b.height() > 0 && b.height() < snow.getHeight() / 5) {
+                      out.add(b);
+                      return;
+                  }
+                  for (int i = 0; i < n.getChildCount(); i++) scan(n.getChild(i), out);
               }
 
               @Override
+              public void onAccessibilityEvent(AccessibilityEvent e) { check(); }
+
+              @Override
+              public void onInterrupt() { }
+
+              @Override
               public void onDestroy() {
+                  handler.removeCallbacks(tick);
                   if (snow != null) getSystemService(WindowManager.class).removeView(snow);
                   snow = null;
                   super.onDestroy();
               }
 
+              static class Ledge {
+                  Rect box;
+                  float amount;
+              }
+
               static class SnowView extends View {
-                  private static final int N = 180, COLS = 90;
+                  private static final int N = 140, COLS = 90;
                   private final float[] x = new float[N], y = new float[N], r = new float[N];
+                  private final float[] base = new float[N], v = new float[N];
+                  private final boolean[] alive = new boolean[N];
                   private final float[] pile = new float[COLS];
+                  private final Map<String, Ledge> ledges = new HashMap<>();
+                  private final List<float[]> debris = new ArrayList<>();
                   private final Random rnd = new Random();
                   private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
                   private final Path path = new Path();
                   private final float dp;
+                  private int mode = 0;
                   private long last;
 
                   SnowView(Context c) {
                       super(c);
                       dp = c.getResources().getDisplayMetrics().density;
-                      paint.setColor(0xFFFFFFFF);
+                      paint.setColor(0xEEFFFFFF);
                   }
 
-                  @Override
-                  protected void onSizeChanged(int w, int h, int ow, int oh) {
-                      for (int i = 0; i < N; i++) {
-                          x[i] = rnd.nextFloat() * w;
-                          y[i] = rnd.nextFloat() * h;
-                          r[i] = (1.2f + rnd.nextFloat() * 2.5f) * dp;
+                  void setMode(int m) {
+                      if (m == mode) return;
+                      if (m != 1) {
+                          for (Ledge l : ledges.values()) shed(l);
+                          ledges.clear();
                       }
+                      if (mode == 0) {
+                          Arrays.fill(pile, 0);
+                          for (int i = 0; i < N; i++) {
+                              x[i] = rnd.nextFloat() * getWidth();
+                              y[i] = -rnd.nextFloat() * getHeight() * 0.8f;
+                              r[i] = (0.7f + rnd.nextFloat() * 1.1f) * dp;
+                              base[i] = (14 + rnd.nextFloat() * 8) * dp + r[i] * 6;
+                              v[i] = base[i];
+                              alive[i] = true;
+                          }
+                      }
+                      mode = m;
+                      invalidate();
+                  }
+
+                  void setIcons(List<Rect> icons) {
+                      int[] at = new int[2];
+                      getLocationOnScreen(at);
+                      Map<String, Ledge> next = new HashMap<>();
+                      for (Rect box : icons) {
+                          box.offset(-at[0], -at[1]);
+                          String key = box.toShortString();
+                          Ledge l = ledges.remove(key);
+                          if (l == null) {
+                              l = new Ledge();
+                              l.box = box;
+                          }
+                          next.put(key, l);
+                      }
+                      for (Ledge gone : ledges.values()) shed(gone);
+                      ledges.clear();
+                      ledges.putAll(next);
+                  }
+
+                  private void shed(Ledge l) {
+                      if (l.amount < dp) return;
+                      for (int k = 0; k < 8; k++) {
+                          debris.add(new float[]{
+                                  l.box.left + rnd.nextFloat() * l.box.width(),
+                                  top(l) - rnd.nextFloat() * l.amount,
+                                  rnd.nextFloat() * 60 * dp,
+                                  (0.8f + rnd.nextFloat()) * dp});
+                      }
+                  }
+
+                  private float top(Ledge l) {
+                      return l.box.top + l.box.height() * 0.08f;
                   }
 
                   @Override
                   protected void onDraw(Canvas canvas) {
                       int w = getWidth(), h = getHeight();
                       long now = System.currentTimeMillis();
-                      float dt = last == 0 ? 0 : Math.min(now - last, 100) / 1000f;
+                      float dt = Math.min(now - last, 50) / 1000f;
                       last = now;
+                      boolean falling = mode == 0;
                       float col = w / (float) (COLS - 1);
-                      float max = h * 0.12f;
+                      boolean busy = !falling;
+
                       for (int i = 0; i < N; i++) {
-                          y[i] += r[i] * 22 * dt;
-                          x[i] += (float) Math.sin(now / 900.0 + i) * 14 * dp * dt;
+                          if (!alive[i]) continue;
+                          busy = true;
+                          if (falling) v[i] += 1200 * dp * dt;
+                          float before = y[i];
+                          y[i] += v[i] * dt;
+                          x[i] += (float) Math.sin(now / 1200.0 + i) * 8 * dp * dt;
+                          boolean landed = false;
+                          if (mode == 1) {
+                              for (Ledge l : ledges.values()) {
+                                  float t = top(l) - l.amount * 0.5f;
+                                  float side = l.box.width() * 0.15f;
+                                  if (before < t && y[i] >= t && x[i] > l.box.left + side && x[i] < l.box.right - side) {
+                                      l.amount = Math.min(9 * dp, l.amount + r[i] * 0.45f);
+                                      landed = true;
+                                      break;
+                                  }
+                              }
+                          }
                           int c = Math.max(0, Math.min(COLS - 1, Math.round(x[i] / col)));
-                          if (y[i] >= h - pile[c]) {
+                          if (!falling && !landed && y[i] >= h - pile[c]) {
                               for (int k = -3; k <= 3; k++) {
                                   int j = c + k;
                                   if (j >= 0 && j < COLS)
-                                      pile[j] = Math.min(max, pile[j] + r[i] * 0.12f * (4 - Math.abs(k)) / 4);
+                                      pile[j] = Math.min(h * 0.05f, pile[j] + r[i] * 0.15f * (4 - Math.abs(k)) / 4);
                               }
+                              landed = true;
+                          }
+                          if (landed) {
                               y[i] = -r[i];
                               x[i] = rnd.nextFloat() * w;
                           }
-                          canvas.drawCircle(x[i], y[i], r[i], paint);
+                          if (falling && y[i] > h) alive[i] = false;
+                          else if (y[i] > -r[i]) canvas.drawCircle(x[i], y[i], r[i], paint);
                       }
+
+                      for (Iterator<float[]> it = debris.iterator(); it.hasNext(); ) {
+                          float[] d = it.next();
+                          d[2] += 900 * dp * dt;
+                          d[1] += d[2] * dt;
+                          if (d[1] > h) it.remove();
+                          else canvas.drawCircle(d[0], d[1], d[3], paint);
+                          busy = true;
+                      }
+
+                      for (Ledge l : ledges.values()) {
+                          if (l.amount <= 0) continue;
+                          float left = l.box.left + l.box.width() * 0.15f;
+                          float right = l.box.right - l.box.width() * 0.15f;
+                          float t = top(l);
+                          path.reset();
+                          path.moveTo(left, t);
+                          path.quadTo((left + right) / 2, t - l.amount * 2, right, t);
+                          path.quadTo((left + right) / 2, t + 2 * dp, left, t);
+                          canvas.drawPath(path, paint);
+                      }
+
                       path.reset();
                       path.moveTo(0, h);
-                      for (int c = 0; c < COLS; c++) path.lineTo(c * col, h - pile[c]);
+                      for (int c = 0; c < COLS; c++) {
+                          if (falling) pile[c] = Math.max(0, pile[c] - h * 0.1f * dt);
+                          if (pile[c] > 0) busy = true;
+                          path.lineTo(c * col, h - pile[c]);
+                      }
                       path.lineTo(w, h);
                       path.close();
                       canvas.drawPath(path, paint);
-                      postInvalidateDelayed(33);
+
+                      if (busy) postInvalidateDelayed(16);
                   }
               }
           }
@@ -213,4 +358,4 @@ jobs:
       - run: gh release create "v${{ github.run_number }}" Kar.apk --title Kar --notes Kar
         env:
           GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
+          GH_REPO: ${{ github.repository }} 
